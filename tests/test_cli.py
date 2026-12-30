@@ -93,6 +93,12 @@ def test_session_by_id_latest_and_subagents(home, capsys):
         assert "abc123.jsonl" in text and "1 subagent with 3 requests, 33k tokens and $0.062 of their own" in text
 
 
+def test_subagent_listed_by_all_can_be_opened_by_its_id(home, capsys):
+    simple().save(home / "p" / "abc123" / "subagents" / "agent-77.jsonl")
+    assert "agent-77 " in out(capsys, "all", "--days", 0)
+    assert "agent-77.jsonl" in out(capsys, "session", "agent-77")
+
+
 def test_page_is_escaped_and_self_contained(tmp_path, capsys):
     log = simple()
     log.rows[2]["message"]["content"][0]["input"]["command"] = "echo '<script>alert(1)</script>' &"
@@ -153,7 +159,8 @@ def test_no_tokens_at_all_and_half_a_character(tmp_path, capsys):
     log.rows[2]["message"]["content"][0]["input"]["command"] = "cut \ud83d"
     f = tmp_path / "s.jsonl"
     f.write_text("\n".join(json.dumps(r) for r in log.rows), encoding="utf-8")
-    assert "No input tokens reported." in out(capsys, "session", f)
+    text = out(capsys, "session", f)
+    assert "No input tokens reported." in text and re.search(r"reported by the API +0 ", text)
     out(capsys, "session", f, "--html", tmp_path / "o.html")
     assert "cut ?" in (tmp_path / "o.html").read_text(encoding="utf-8")
 

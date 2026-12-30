@@ -66,7 +66,7 @@ It needs Python 3.11 or newer. That reports on your latest session. Everything s
 
 | command | does |
 |---|---|
-| `gunsal session ID` | one session, by id, the beginning of an id, or file |
+| `gunsal session ID` | one session or subagent, by id, the beginning of an id, or file |
 | `gunsal session --html report.html` | a new page with area charts over the requests, for light and dark screens and phones |
 | `gunsal session --json` | the same numbers as data |
 | `gunsal all --days 7` | all sessions and subagents whose file changed in the last 7 days, each counted whole, `--days 0` for everything |

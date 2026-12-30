@@ -192,7 +192,7 @@ def _where(d: dict) -> list[str]:
         rows.append([r["category"], str(r["blocks"]), short(r["size"]), short(r["carried"]), f"{r['carried'] / n:.1%}", money(r["dollars"]), unused])
     rows.append(["not explained, since the start", "", "", short(t["unexplained_from_start"]), f"{t['unexplained_from_start'] / n:.1%}", money(t["unexplained_from_start_dollars"]), "-"])
     rows.append(["not explained, added later", "", "", short(t["unexplained_growth"]), f"{t['unexplained_growth'] / n:.1%}", money(t["unexplained_growth_dollars"]), "-"])
-    rows.append(["reported by the API", "", "", short(n), "100.0%", money(t["input_dollars"]), ""])
+    rows.append(["reported by the API", "", "", short(t["carried_reported"]), "100.0%", money(t["input_dollars"]), ""])
     out = ["Where the tokens went", *table(["", "blocks", "size", "carried", "share", "cost", "no visible use"], rows)]
     out.append(f"Too high and too low can cancel out. Without signs, the remainder added later is {t['unexplained_growth_without_signs'] / n:.1%}.")
     return [*out, "Carried is the size times the number of requests that included it. A negative remainder means the estimates came out too high."]

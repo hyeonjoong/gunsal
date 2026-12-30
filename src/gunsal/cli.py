@@ -29,7 +29,7 @@ def find(name: str | None) -> tuple[Path, Session]:
     """A file, a session id or its beginning, or without a name the latest session that has replies."""
     if name and Path(name).is_file():
         return Path(name), read(Path(name))
-    files = sorted((f for f in root().glob("*/*.jsonl") if not name or f.stem.startswith(name)), key=lambda f: -f.stat().st_mtime)
+    files = sorted((f for f in root().glob("**/*.jsonl" if name else "*/*.jsonl") if not name or f.stem.startswith(name)), key=lambda f: -f.stat().st_mtime)
     if name and len({f.stem for f in files}) > 1:
         raise TranscriptError(f"{len(files)} sessions start with {name}. Give more of the id.")
     for f in files:
@@ -78,8 +78,9 @@ def one(args: argparse.Namespace, table: dict) -> str:
         if Path(args.html).suffix.lower() not in (".html", ".htm"):
             raise TranscriptError(f"--html needs a file name that ends in .html, not {args.html}")
         try:
+            text = page(a, d)
             with Path(args.html).open("x", encoding="utf-8", errors="replace") as out:
-                out.write(page(a, d))
+                out.write(text)
         except FileExistsError:
             raise TranscriptError(f"{args.html} exists already. Choose another name or remove it.") from None
         return f"Wrote {args.html}\n"

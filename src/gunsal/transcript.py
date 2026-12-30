@@ -101,7 +101,8 @@ class Session:
     requests: list[Request] = field(default_factory=list)
     blocks: list[Block] = field(default_factory=list)
     said: list[tuple[int, str]] = field(default_factory=list)  # (request, text the model wrote)
-    order: list[tuple[str, int]] = field(default_factory=list)  # ("block", i) and ("said", i) in file order
+    order: list[tuple[str, int]] = field(default_factory=list)  # ("block", i), ("said", i) and ("drop", i) in file order
+    drops: list[tuple[int, int]] = field(default_factory=list)  # (request, number of requests before it whose replies stayed)
     calls: list[tuple[int, str, dict]] = field(default_factory=list)  # (request, tool, input)
     compactions: list[int] = field(default_factory=list)
     rewinds: int = 0
@@ -197,8 +198,10 @@ class _Reader:
                 self.add("replies and tool calls", kind, "", uuid, row, tokens=guess[i] * (visible / shown if exact else 1), exact=True)
         self.reply = []
 
-    def drop(self, keep: Any) -> None:
+    def drop(self, keep: Any, replies: int = 0) -> None:
         now = len(self.s.requests)
+        self.s.order.append(("drop", len(self.s.drops)))
+        self.s.drops.append((now, replies))
         for b in self.s.blocks:
             if b.leave is None and b.category not in ("system prompt", "tool definitions") and not keep(b):
                 b.leave = now
@@ -223,7 +226,7 @@ class _Reader:
             if self.rewind_to is not None and s.requests and r.prompt < s.requests[-1].prompt:
                 cut = self.rewind_to
                 fresh_rows = {id(b) for b in self.pending if b.category in ("typed messages", "pasted text", "images", "reminders and hooks")}
-                self.drop(lambda b: b.row <= cut or id(b) in fresh_rows)
+                self.drop(lambda b: b.row <= cut or id(b) in fresh_rows, sum(self.last_row_of[x.id] <= cut for x in s.requests))
                 s.rewinds += 1
                 self.fresh = True
             self.rewind_to = None
@@ -278,7 +281,8 @@ class _Reader:
         text = "\n".join(texts)
         if not text:
             return
-        b = self.add(_category(tool), label, text, uuid, row, tool=tool, server=_server(tool), asked=json.dumps(given, sort_keys=True))
+        asked = json.dumps({k: v for k, v in given.items() if k != "description"}, sort_keys=True)  # the description is worded anew each time
+        b = self.add(_category(tool), label, text, uuid, row, tool=tool, server=_server(tool), asked=asked)
         if b and tool in READ:
             b.path = str(given.get("file_path") or given.get("notebook_path") or "")
             b.whole = not given.get("offset") and not given.get("limit") and not given.get("pages")
@@ -297,8 +301,7 @@ class _Reader:
         typed = [p for p in parts if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)]
         if typed and not d.get("isMeta") and len(typed) == len([p for p in parts if isinstance(p, dict) and p.get("type") != "image"]):
             parent = self.rows.get(str(d.get("parentUuid")))
-            later = [r for r in self.last_row_of.values() if parent is not None and r > parent]
-            if later and self.s.requests and self.last_row_of.get(self.s.requests[-1].id, 0) > parent:
+            if parent is not None and self.s.requests and self.last_row_of.get(self.s.requests[-1].id, 0) > parent:
                 self.rewind_to = parent
         for p in parts:
             if not isinstance(p, dict):
@@ -397,7 +400,6 @@ class _Reader:
         keep = {str(x) for k in ("uuids", "allUuids") for x in (kept.get(k) if isinstance(kept.get(k), list) else [])}
         self.drop(lambda b: b.uuid in keep)
         self.s.compactions.append(len(self.s.requests))
-        self.s.order.append(("compact", len(self.s.requests)))
         self.fresh = True
 
 

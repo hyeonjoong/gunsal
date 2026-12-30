@@ -131,7 +131,7 @@ def page(a: Account, d: dict) -> str:
         rows.append([r["category"], short(r["size"]), short(r["carried"]), f"{r['carried'] / n:.1%}", money(r["dollars"]), unused])
     rows.append(["not explained, since the start", "", short(t["unexplained_from_start"]), f"{t['unexplained_from_start'] / n:.1%}", money(t["unexplained_from_start_dollars"]), "-"])
     rows.append(["not explained, added later", "", short(t["unexplained_growth"]), f"{t['unexplained_growth'] / n:.1%}", money(t["unexplained_growth_dollars"]), "-"])
-    rows.append(["reported by the API", "", short(n), "100.0%", money(t["input_dollars"]), ""])
+    rows.append(["reported by the API", "", short(t["carried_reported"]), "100.0%", money(t["input_dollars"]), ""])
     blocks = ["block", "size", "since request", "carried by", "carried", "cost"]
 
     def cells(x: list[dict]) -> list[list[str]]:

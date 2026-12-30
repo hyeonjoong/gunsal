@@ -36,6 +36,7 @@ PRICES: dict[str, list[float]] = {
     "claude-haiku-5-5 over 100000": [0.50, 0.625, 1, 0.05],
     "claude-haiku-4-5": [1, 1.25, 2, 0.10],
 }
+LONG = " over 100000"  # rows with this ending hold for prompts above that many tokens
 FAST = {"claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5"}  # twice the price
 
 
@@ -56,13 +57,14 @@ def load(file: str | None) -> dict[str, list[float]]:
     for model, row in new.items():
         if not (isinstance(row, list) and len(row) == 4 and all(isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0 for x in row)):
             raise PriceError(f"{file}: {model} needs four numbers: input, 5-minute cache write, 1-hour cache write, cache read (dollars per million tokens)")
-    return PRICES | new
+    # A model that is replaced does not keep the built-in row for long prompts.
+    return {k: v for k, v in PRICES.items() if k.removesuffix(LONG) not in new} | new
 
 
 def rates(table: dict[str, list[float]], model: str, prompt: int, fast: bool = False, us_only: bool = False) -> list[float] | None:
     """The four prices that hold for this request, or None for a model that is not in the table."""
-    name = re.sub(r"-\d{8}$", "", model)
-    row = table.get(f"{name} over 100000") if prompt > 100_000 else None
+    name = model if model in table else re.sub(r"-\d{8}$", "", model)
+    row = table.get(name + LONG) if prompt > 100_000 else None
     row = row or table.get(name)
     if row is None:
         return None

@@ -1,5 +1,7 @@
 import base64
+import random
 import struct
+import time
 
 import pytest
 from helpers import KOREAN, THINK, Log, call, say, simple
@@ -325,3 +327,92 @@ def test_values_of_the_wrong_type_do_not_stop_it(tmp_path):
     log.rows += [{"type": "user", "uuid": ["x"], "message": "text"}, {"type": "assistant", "uuid": "y", "message": {"id": ["z"], "usage": {}}}]
     log.rows[-3]["message"]["content"] += [{"type": "text", "text": 5}, {"type": "thinking", "thinking": 5}]
     assert run(log, tmp_path).reported == 33_150
+
+
+def test_use_is_seen_again_after_a_rewind(tmp_path):
+    names = "alpha_beta_1 gamma_delta_2 eps_zeta_3 "
+    log = Log().user("go")
+    log.reply("m1", 0, 9_000, 0, 10, [say("starting with theta_iota_4"), call("t1", "Bash", command="cat a")])  # row 2, stays
+    log.result("t1", names + KOREAN)
+    log.reply("m2", 9_000, 1_600, 0, 10, [say("fine")])
+    log.user("once more", parentUuid="u2")
+    log.reply("m3", 0, 9_020, 0, 10, [call("t2", "Bash", command="cat a")])
+    log.result("t2", names + "theta_iota_4 " + KOREAN)
+    log.reply("m4", 9_020, 1_600, 0, 10, [say(names + "theta_iota_4")])
+    a = run(log, tmp_path)
+    gone, new = [e for e in a.entries if e.block.category == "command output"]
+    assert a.session.rewinds == 1
+    assert (gone.requests, gone.use.level) == (1, "none")
+    assert (new.use.level, new.use.found["name"]) == ("clear", 3)  # theta_iota_4 was already said before the result
+
+
+def test_same_command_with_another_description_is_a_repeat(tmp_path):
+    log = rerun()
+    log.rows[1]["message"]["content"][0]["input"]["description"] = "Run the tests"
+    log.rows[3]["message"]["content"][1]["input"]["description"] = "Run them again"
+    first, again = [e for e in run(log, tmp_path).entries if e.block.category == "command output"]
+    assert (first.habit, again.habit) == ("filter", "repeat")
+
+
+def test_line_of_an_attached_file_is_recognised(tmp_path):
+    line = "a line of the file that is long enough to count"
+    log = Log().user("go")
+    log.row("attachment", attachment={"type": "file", "filename": "/w/a.py"}, rendered=[f"1\t{line}\n2\tb"])
+    log.reply("m1", 0, 9_000, 0, 10, [say(line)])
+    entry = next(e for e in run(log, tmp_path).entries if e.block.category == "files read")
+    assert (entry.use.level, entry.use.found["line"]) == ("clear", 1)
+
+
+def test_own_prices_hold_for_dated_names_and_long_prompts(tmp_path):
+    f = tmp_path / "p.json"
+    f.write_text('{"mine-20260101": [1, 2, 3, 4], "claude-haiku-5-5": [5, 6, 7, 8]}', encoding="utf-8")
+    table = load(str(f))
+    assert rates(table, "mine-20260101", 1) == [1, 2, 3, 4]
+    assert rates(table, "claude-haiku-5-5", 100_001) == [5, 6, 7, 8]
+
+
+def test_costs_are_the_same_as_when_every_block_is_priced_in_every_request(tmp_path):
+    rnd = random.Random(3)
+    log, size = Log().user("go"), 9_000
+    log.row("attachment", attachment={"type": "prompt_snapshot", "systemPrompt": ["word " * 200], "tools": [{"name": "Bash", "description": "runs it"}]})
+    for i in range(60):
+        read_part, write = rnd.choice([(size, 700), (size, 700), (0, size + 700), (size // 2, size // 2)])
+        log.reply(f"m{i}", read_part, write, rnd.choice([0, 300]), 50, [say(f"step {i}"), call(f"t{i}", "Bash", command=f"run {i}")], hour=rnd.choice([0, 200]))
+        size += 900
+        log.result(f"t{i}", KOREAN[: rnd.randint(1, 900)])
+        if i in (20, 41):
+            log.row("system", subtype="compact_boundary", compactMetadata={"preservedMessages": {"uuids": [log.rows[-1]["uuid"]]}})
+            size = 12_000
+    a = run(log, tmp_path)
+    front = ("system prompt", "tool definitions")
+    order = sorted(a.entries, key=lambda e: (e.block.category not in front, e.block.enter if e.block.category not in front else 0, e.block.category not in ("thinking", "replies and tool calls")))
+    wanted = {id(e): 0.0 for e in a.entries}
+    for q, r in enumerate(a.session.requests):
+        carried = [e for e in order if e.block.enter <= q < e.block.leave]
+        known = sum(e.block.tokens for e in carried)
+        at = min(max(a.stacks["not explained"][0], 0), r.prompt)
+        stretch = (r.prompt - at) / known
+        written = r.write_5m + r.write_1h
+        write_price = (r.write_5m * 5 + r.write_1h * 8) / written if written else 0
+        for e in carried:
+            end = at + e.block.tokens * stretch
+            cached = max(0, min(end, r.read) - at)
+            new = max(0, min(end, r.read + written) - max(at, r.read))
+            wanted[id(e)] += (cached * 0.2 + new * write_price + (end - at - cached - new) * 4) / stretch
+            at = end
+    for e in a.entries:
+        assert e.requests == e.block.leave - e.block.enter
+        assert e.dollars * 1e6 == pytest.approx(wanted[id(e)], abs=0.01)
+
+
+def test_long_session_does_not_take_minutes(tmp_path):
+    log, size = Log().user("go"), 9_000
+    for i in range(3_000):
+        given = {"file_path": "/w/a.py", "offset": i} if i % 3 else {"command": f"ls {i}"}
+        log.reply(f"m{i}", size, 500, 0, 20, [say(f"step_{i:05d}_x"), call(f"t{i}", "Read" if i % 3 else "Bash", **given)])
+        log.result(f"t{i}", "\n".join(f"{i + k}\trow_{i:05d}_{k:03d} value" for k in range(20)))
+        size += 500
+    session = read(log.save(tmp_path / "s.jsonl"))
+    start = time.process_time()
+    account(session, PRICES)
+    assert time.process_time() - start < 10  # under 1 second here, 0.1.0 needed more than 20

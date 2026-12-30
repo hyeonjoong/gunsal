@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from itertools import accumulate, chain
 from statistics import median
 
 from .prices import rates
@@ -22,7 +24,8 @@ HANGUL = re.compile(r"[\uac00-\ud7a3]{4,}")
 PREFIX = re.compile(r"(?m)^[^\S\n]*\d+(?:\t|\u2192)")
 
 LINE = 30  # shortest line, without spaces at the ends, whose copy counts as use
-FIXED = {"system prompt", "tool definitions", "instructions and lists"}  # sent at the start, where no growth can be measured
+FRONT = {"system prompt", "tool definitions"}  # stand before everything else in the prompt
+FIXED = FRONT | {"instructions and lists"}  # sent at the start, where no growth can be measured
 UNKNOWN_ERROR = 0.15  # used when a session is too short to measure its own error; the probe texts were within 15%
 SHORT_OUTPUT = 500  # tokens a filtered command output is assumed to keep
 SHORT_REPORT = 300  # tokens a subagent report is assumed to take
@@ -101,16 +104,33 @@ class Account:
     growth_gap_absolute: float = 0.0
 
 
-def _live(s: Session) -> list[list[int]]:
-    live: list[list[int]] = [[] for _ in s.requests]
-    front = [i for i, b in enumerate(s.blocks) if b.category in ("system prompt", "tool definitions")]
-    known = set(front)
-    # A reply is written down as a block after the results of its calls, but stands before them in the prompt.
-    rest = sorted((i for i in range(len(s.blocks)) if i not in known), key=lambda i: (s.blocks[i].enter, s.blocks[i].category not in ("thinking", "replies and tool calls")))
-    for i in front + rest:
-        for q in range(s.blocks[i].enter, s.blocks[i].leave):
-            live[q].append(i)
-    return live
+def _spread(n: int, spans: list[tuple[int, int, float]]) -> list[float]:
+    """For each of n requests the sum of the sizes of (enter, leave, size) that it carried."""
+    step = [0.0] * (n + 1)
+    for enter, leave, size in spans:
+        if enter < leave:
+            step[enter] += size
+            step[leave] -= size
+    return [round(x, 6) for x in accumulate(step[:n])]
+
+
+def _live(s: Session) -> Iterator[Callable[[], Iterator[int]]]:
+    """For each request a way to go through the blocks it carried, from the end of the prompt to its front."""
+    entering: dict[int, list[int]] = defaultdict(list)
+    for i, b in enumerate(s.blocks):
+        if b.enter < b.leave:
+            entering[b.enter].append(i)
+    front: list[int] = []
+    rest: list[int] = []
+    for q in range(len(s.requests)):
+        if s.blocks_leaving.get(q):
+            front = [i for i in front if s.blocks[i].leave > q]
+            rest = [i for i in rest if s.blocks[i].leave > q]
+        new = entering[q]
+        front += [i for i in new if s.blocks[i].category in FRONT]
+        # A reply is written down as a block after the results of its calls, but stands before them in the prompt.
+        rest += sorted((i for i in new if s.blocks[i].category not in FRONT), key=lambda i: s.blocks[i].category not in ("thinking", "replies and tool calls"))
+        yield lambda front=front, rest=rest: chain(reversed(rest), reversed(front))
 
 
 def calibrate(s: Session) -> tuple[dict[str, float], dict[str, tuple[int, float, float]]]:
@@ -176,22 +196,26 @@ def find_use(s: Session) -> list[Use]:
     kept: dict[int, dict[str, str]] = {}
     for what, i in s.order:
         if what == "said":
-            seen |= said_signs[i].keys()
+            seen.update(said_signs[i])  # not |= with keys(), which copies the whole set
             continue
-        if what == "compact":
-            kept = {j: x for j, x in kept.items() if s.blocks[j].leave > i}
+        if what == "drop":
+            now, replies = s.drops[i]
+            kept = {j: x for j, x in kept.items() if s.blocks[j].leave > now}
             seen = {x for v in kept.values() for x in v}
+            seen |= {x for (q, _), found in zip(s.said, said_signs, strict=True) if q < replies for x in found}
             continue
         b = s.blocks[i]
         if not b.text:
             uses[i].level = "not judged"
             continue
-        text = PREFIX.sub("", b.text) if b.tool in READ else b.text
+        text = PREFIX.sub("", b.text) if b.category == "files read" else b.text
         found = signs(text)
         if CATEGORIES[b.category]:
             u = uses[i]
             hits: dict[str, list[int]] = {}
-            for x in found.keys() - seen:
+            for x in found:
+                if x in seen:
+                    continue
                 at = [q for q in where.get(x, ()) if b.enter <= q < b.leave]
                 if at:
                     hits[x] = at
@@ -212,7 +236,7 @@ def find_use(s: Session) -> list[Use]:
                     u.span = (min(used), max(used)) if used else None
         else:
             uses[i].level = "not judged"
-        seen |= found.keys()
+        seen.update(found)
         kept[i] = found
     return uses
 
@@ -223,18 +247,19 @@ def _repeats(s: Session) -> dict[int, int]:
     A command that ran again after an edit is left out: it checked the change, even when it printed the same.
     """
     out: dict[int, int] = {}
-    reads: dict[str, list[int]] = defaultdict(list)
+    reads: dict[str, list[tuple[int, set[tuple[int, str]]]]] = defaultdict(list)
     same: dict[tuple[str, str, str], int] = {}
     edits = [q for q, tool, _ in s.calls if tool in EDITS]
     for i, b in enumerate(s.blocks):
         if b.tool in READ and b.lines:
             now = set(b.lines.items())
-            for j in reversed(reads[b.path]):
-                if s.blocks[j].leave > b.enter and now <= set(s.blocks[j].lines.items()):
+            reads[b.path] = [(j, x) for j, x in reads[b.path] if s.blocks[j].leave > b.enter]
+            for j, before in reversed(reads[b.path]):
+                if now <= before:
                     out[i] = j
                     break
             else:
-                reads[b.path].append(i)
+                reads[b.path].append((i, now))
         elif b.tool and CATEGORIES[b.category] and b.tokens >= 100:
             key = (b.tool, b.asked, b.text)
             j = same.get(key)
@@ -269,32 +294,22 @@ def _habit(e: Entry, entries: list[Entry], called: set[str], tools_used: set[str
     return "", 0.0
 
 
-def _turning(s: Session, entries: list[Entry], live: list[list[int]]) -> tuple[dict | None, list[float], list[float]]:
+def _turning(s: Session, entries: list[Entry]) -> tuple[dict | None, list[float], list[float]]:
     """The earliest request from which, until the end, at least half of the judged context was never visibly used again."""
-    idle, later = [], []
-    for q, ids in enumerate(live):
-        a = c = 0.0
-        for i in ids:
-            e = entries[i]
-            if e.use.level == "not judged":
-                continue
-            if e.use.last is not None and e.use.last >= q:
-                c += e.block.tokens
-            else:
-                a += e.block.tokens
-        idle.append(a)
-        later.append(c)
-    start = len(live)
+    n = len(s.requests)
+    judged = [(e.block, e.block.enter if e.use.last is None else e.use.last + 1) for e in entries if e.use.level != "not judged"]
+    idle = _spread(n, [(since, b.leave, b.tokens) for b, since in judged])
+    later = _spread(n, [(b.enter, since, b.tokens) for b, since in judged])
+    start = n
     while start and idle[start - 1] >= later[start - 1] and idle[start - 1] > 0:
         start -= 1
-    if len(live) - start < 10 or idle[start] < 5000:
+    if n - start < 10 or idle[start] < 5000:
         # move forward to the first request that carries enough to matter
-        start = next((q for q in range(start, len(live)) if idle[q] >= 5000), len(live))
-        if len(live) - start < 10:
+        start = next((q for q in range(start, n) if idle[q] >= 5000), n)
+        if n - start < 10:
             return None, idle, later
-    leaving = [i for i in live[start] if entries[i].use.level != "not judged" and not (entries[i].use.last is not None and entries[i].use.last >= start)]
-    carried = sum(entries[i].block.tokens * (entries[i].block.leave - start) for i in leaving)
-    return {"request": start + 1, "idle_tokens": idle[start], "judged_tokens": idle[start] + later[start], "requests_after": len(live) - start, "carried_after": carried}, idle, later
+    carried = sum(b.tokens * (b.leave - start) for b, since in judged if since <= start < b.leave)
+    return {"request": start + 1, "idle_tokens": idle[start], "judged_tokens": idle[start] + later[start], "requests_after": n - start, "carried_after": carried}, idle, later
 
 
 def account(s: Session, table: dict[str, list[float]], skip: set[str] | None = None) -> Account:
@@ -310,19 +325,22 @@ def account(s: Session, table: dict[str, list[float]], skip: set[str] | None = N
     entries = [Entry(b, u) for b, u in zip(s.blocks, find_use(s), strict=True)]
     for i, j in _repeats(s).items():
         entries[i].repeat_of = j
-    live = _live(s)
-    gap0 = s.requests[0].prompt - sum(s.blocks[i].tokens for i in live[0])
+    n = len(s.requests)
     total = Account(s, entries, 0, 0, 0.0, {}, 0.0, 0.0, 0.0, 0.0, errors, factors, None, [], {}, {}, 0, 0)
-    total.stacks = {c: [0.0] * len(live) for c in CATEGORIES} | {"not explained": [0.0] * len(live)}
-    for q, (r, ids) in enumerate(zip(s.requests, live, strict=True)):
-        known = 0.0
-        for i in ids:
-            known += s.blocks[i].tokens
-            total.stacks[s.blocks[i].category][q] += s.blocks[i].tokens
+    spans: dict[str, list[tuple[int, int, float]]] = {c: [] for c in CATEGORIES}
+    for b in s.blocks:
+        spans[b.category].append((b.enter, b.leave, b.tokens))
+    total.stacks = {c: _spread(n, x) for c, x in spans.items()}
+    sizes = [sum(x) for x in zip(*total.stacks.values(), strict=True)]
+    total.stacks["not explained"] = [r.prompt - x for r, x in zip(s.requests, sizes, strict=True)]
+    gap0 = total.stacks["not explained"][0]
+    counted, read_prices = [0], [0.0]  # sums over the requests before each one
+    for q, (r, known, ids) in enumerate(zip(s.requests, sizes, _live(s), strict=True)):
         gap = r.prompt - known
-        total.stacks["not explained"][q] = gap
         total.prompts.append(r.prompt)
         total.shrinks += bool(q and r.prompt < s.requests[q - 1].prompt and not r.fresh_start)
+        counted.append(counted[-1] + (r.id not in skip))
+        read_prices.append(read_prices[-1])
         if r.id in skip:
             continue
         total.counted += 1
@@ -349,22 +367,29 @@ def account(s: Session, table: dict[str, list[float]], skip: set[str] | None = N
             in_write = max(0.0, min(b, r.read + written) - max(a, r.read))
             return in_cache * price[3] + in_write * write_price + max(0.0, b - a - in_cache - in_write) * price[0]
 
-        at, explained = front, 0.0
-        for i in ids:
-            e = entries[i]
-            t = e.block.tokens
-            e.carried += t
-            e.requests += 1
-            if t and stretch:
-                end = at + t * stretch
-                # most blocks lie wholly in the cached part, and long sessions have millions of these steps
-                d = (t * price[3] if end <= r.read else paid(at, end) / stretch) / 1e6
-                e.dollars += d
-                explained += d
-                at = end
+        explained = 0.0
+        if stretch:
+            # Every block gets the price of the cached part. Those at the end, behind the cached part, get the difference.
+            read_prices[-1] += price[3]
+            explained = known * price[3] / 1e6
+            end = float(r.prompt)
+            for i in ids():
+                if end <= r.read:
+                    break
+                at = end - entries[i].block.tokens * stretch
+                more = (paid(at, end) / stretch - entries[i].block.tokens * price[3]) / 1e6
+                entries[i].dollars += more
+                explained += more
+                end = at
         start = paid(0.0, front) / 1e6
         total.start_gap_dollars += start
         total.growth_gap_dollars += cost - explained - start
+    for e in entries:
+        b = e.block
+        if b.enter < b.leave:
+            e.requests = counted[b.leave] - counted[b.enter]
+            e.carried = b.tokens * e.requests
+            e.dollars += b.tokens * (read_prices[b.leave] - read_prices[b.enter]) / 1e6
     called = {c.split("__")[1] for _, c, _ in s.calls if c.startswith("mcp__") and c.count("__") >= 2}
     called |= {re.sub(r"[^\w-]", "_", x) for x in called}
     tools_used = {c for _, c, _ in s.calls}
@@ -372,7 +397,7 @@ def account(s: Session, table: dict[str, list[float]], skip: set[str] | None = N
         e.block.server = re.sub(r"[^\w-]", "_", e.block.server)
         e.habit, share = _habit(e, entries, called, tools_used)
         e.saves = share
-    total.turning, idle, later = _turning(s, entries, live)
+    total.turning, idle, later = _turning(s, entries)
     total.use_stacks = {
         "visibly used later": later,
         "no visible use from here on": idle,
